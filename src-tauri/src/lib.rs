@@ -474,6 +474,7 @@ struct PlatformInfo {
     id: &'static str,
     label: &'static str,
     kind: &'static str,
+    group: &'static str,
     domains: Vec<&'static str>,
 }
 
@@ -488,6 +489,7 @@ fn list_platforms() -> Vec<PlatformInfo> {
                 platforms::Kind::Engine => "kereső",
                 platforms::Kind::Site => "domain",
             },
+            group: p.group,
             domains: p.domains.to_vec(),
         })
         .collect()
@@ -1513,8 +1515,8 @@ async fn browser_capture_text(
 }
 
 #[tauri::command]
-fn browser_tab_links(query: String, enabled_platforms: Option<Vec<String>>) -> Vec<platforms::PlatformLink> {
-    platforms::tab_links(query.trim(), &enabled_platforms.unwrap_or_default())
+fn browser_tab_links(query: String, enabled_platforms: Option<Vec<String>>, group: Option<String>) -> Vec<platforms::PlatformLink> {
+    platforms::tab_links(query.trim(), &enabled_platforms.unwrap_or_default(), group.as_deref().unwrap_or("general"))
 }
 
 #[tauri::command]
