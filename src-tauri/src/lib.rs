@@ -13,6 +13,7 @@ mod history;
 mod integrity;
 mod platforms;
 mod provenance;
+mod shot;
 mod release;
 mod story;
 
@@ -94,7 +95,7 @@ pub struct Source {
     pub relevance_note: String,
     pub probative_value: String,
     pub missing_points: String,
-    /// "teljes_oldal", "kijelolt_szoveg" vagy üres (régi rekord, ismeretlen).
+    /// "teljes_oldal", "kijelolt_szoveg", "kepkivagas" vagy üres (régi rekord, ismeretlen).
     pub capture_kind: String,
     pub capture_truncated: bool,
 }
@@ -710,6 +711,10 @@ fn remove_case(db_path: &str, id: i64) -> Result<String, String> {
             );
             continue;
         }
+        // képkivágásnál a forrás mellett két képfájl is van (nézet, kivágás)
+        let (view, cut) = shot::sibling_paths(path);
+        let _ = fs::remove_file(view);
+        let _ = fs::remove_file(cut);
         match fs::remove_file(path) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -798,6 +803,9 @@ fn delete_source(state: tauri::State<'_, DbState>, id: i64) -> Result<String, St
 
     if !file_path.is_empty() {
         if is_within_archive(&state.db_path, &file_path) {
+            let (view, cut) = shot::sibling_paths(&file_path);
+            let _ = fs::remove_file(view);
+            let _ = fs::remove_file(cut);
             match fs::remove_file(&file_path) {
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1142,6 +1150,7 @@ pub fn store_source(db_path: &str, input: ArchiveInput) -> Result<Source, String
     let capture_kind = match capture_kind.as_deref() {
         Some("teljes_oldal") => "teljes_oldal".to_string(),
         Some("kijelolt_szoveg") => "kijelolt_szoveg".to_string(),
+        Some("kepkivagas") => "kepkivagas".to_string(),
         _ => String::new(),
     };
     let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -1408,11 +1417,14 @@ async fn browser_open_tab(
             // az élő oldal szövegének visszajuttatása (archiváláshoz): megszakított sentinel-navigáció
             if target.host_str() == Some(SENTINEL_HOST) {
                 if let Some(fragment) = target.fragment() {
+                    let payload = percent_decode(fragment);
+                    // a képkivágó szkript válasza külön eseményt kap
+                    let event = if payload.starts_with(r#"{"irbr_kind":"crop""#) { "browser-crop" } else { "browser-page-text" };
                     let _ = nav_app.emit(
-                        "browser-page-text",
+                        event,
                         serde_json::json!({
                             "label": nav_label.clone(),
-                            "payload": percent_decode(fragment),
+                            "payload": payload,
                         }),
                     );
                 }
@@ -1560,6 +1572,180 @@ async fn browser_action(app: tauri::AppHandle, tab_id: String, action: String) -
 }
 
 /// Kéri az aktív oldal megjelenített szövegét; az eredmény a `browser-page-text` eseményben érkezik.
+#[tauri::command]
+async fn browser_crop_start(app: tauri::AppHandle, tab_id: String) -> Result<(), String> {
+    let label = browser_label(&tab_id)?;
+    let webview = app
+        .get_webview(&label)
+        .ok_or_else(|| "A böngészőfül nem található.".to_string())?;
+    webview.eval(shot::CROP_SCRIPT).map_err(|e| e.to_string())
+}
+
+/// A fül teljes látható nézetének PNG-je (DevTools `Page.captureScreenshot`). A válasz egy csatornán
+/// érkezik, mert a WebView2 a főszálon hívja vissza; azt nem blokkolhatjuk.
+#[cfg(windows)]
+fn start_viewport_capture(webview: &tauri::Webview) -> Result<std::sync::mpsc::Receiver<Result<String, String>>, String> {
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use windows::core::HSTRING;
+    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    webview
+        .with_webview(move |platform| {
+            let controller = platform.controller();
+            let started = unsafe {
+                controller.CoreWebView2().map_err(|e| e.to_string()).and_then(|core| {
+                    let done = tx.clone();
+                    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |error, json: String| {
+                        let _ = done.send(match error {
+                            Ok(()) => Ok(json),
+                            Err(e) => Err(e.to_string()),
+                        });
+                        Ok(())
+                    }));
+                    core.CallDevToolsProtocolMethod(
+                        &HSTRING::from("Page.captureScreenshot"),
+                        &HSTRING::from(r#"{"format":"png","fromSurface":true}"#),
+                        &handler,
+                    )
+                    .map_err(|e| e.to_string())
+                })
+            };
+            if let Err(error) = started {
+                let _ = tx.send(Err(error));
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(rx)
+}
+
+#[cfg(not(windows))]
+fn start_viewport_capture(_webview: &tauri::Webview) -> Result<std::sync::mpsc::Receiver<Result<String, String>>, String> {
+    Err("A képkivágás csak Windows alatt érhető el.".to_string())
+}
+
+/// Képkivágás archiválása: a teljes látható nézet (eredeti) és a kijelölt kivágás, mindkettő
+/// hash-elve, a forrással és a bizonyíték-naplóval együtt.
+fn store_screenshot(
+    db_path: &str,
+    case_id: i64,
+    search_run_id: Option<i64>,
+    query: Option<String>,
+    tab_label: Option<String>,
+    crop: shot::CropPayload,
+    full_png: Vec<u8>,
+) -> Result<Source, String> {
+    let cropped = shot::crop_png(&full_png, &crop)?;
+    let full_hash = shot::sha256_hex(&full_png);
+    let crop_hash = shot::sha256_hex(&cropped.png);
+    let title = if crop.title.trim().is_empty() { crop.url.clone() } else { crop.title.clone() };
+    let content = [
+        format!("Cím: {title}"),
+        format!("URL: {}", crop.url),
+        format!("Fül: {}", tab_label.clone().unwrap_or_else(|| "kézzel megnyitott oldal".into())),
+        format!("Lekérdezés: {}", query.clone().unwrap_or_default()),
+        "Forrás: beépített böngésző, képernyőkép a felhasználó által látott nézetről".to_string(),
+        "Rögzítés módja: KÉPKIVÁGÁS (a teljes látható nézet eredeti képe és a belőle kijelölt terület)".to_string(),
+        format!("Teljes nézet (eredeti kép): {}×{} képpont, SHA-256 {full_hash}", cropped.image_w, cropped.image_h),
+        format!("Kivágás: {}×{} képpont, SHA-256 {crop_hash}", cropped.px.2, cropped.px.3),
+        format!("Kivágás helye a nézetben (CSS px): x {}, y {}, {}×{}; nézet: {}×{}, pixelsűrűség {}, görgetés: {}/{}", crop.x, crop.y, crop.w, crop.h, crop.vw, crop.vh, crop.dpr, crop.scroll_x, crop.scroll_y),
+    ]
+    .join("\n");
+
+    let source = store_source(
+        db_path,
+        ArchiveInput {
+            case_id,
+            search_run_id,
+            title: title.clone(),
+            url: crop.url.clone(),
+            tier: 3,
+            content,
+            published_at: None,
+            modified_at: None,
+            time_source: None,
+            capture_kind: Some("kepkivagas".into()),
+            capture_truncated: false,
+        },
+    )?;
+
+    let (full_path, crop_path) = shot::sibling_paths(&source.file_path);
+    let discard = |reason: String| -> String {
+        let _ = fs::remove_file(&full_path);
+        let _ = fs::remove_file(&crop_path);
+        if let Ok(conn) = get_connection(db_path) {
+            let _ = conn.execute("DELETE FROM sources WHERE id = ?1", params![source.id]);
+        }
+        let _ = fs::remove_file(&source.file_path);
+        reason
+    };
+    shot::write_new(&full_path, &full_png).map_err(|e| discard(format!("A képfájl nem írható: {e}")))?;
+    shot::write_new(&crop_path, &cropped.png).map_err(|e| discard(format!("A kivágás fájlja nem írható: {e}")))?;
+
+    let conn = get_connection(db_path)?;
+    evidence::load_or_create_key(db_path)
+        .and_then(|key| {
+            evidence::append(
+                &conn,
+                &key,
+                case_id,
+                "screenshot_captured",
+                Some(source.id),
+                serde_json::json!({
+                    "source_id": source.id,
+                    "url": crop.url,
+                    "title": title,
+                    "query": query,
+                    "tab": tab_label,
+                    "full_file": full_path,
+                    "full_sha256": full_hash,
+                    "full_bytes": full_png.len(),
+                    "crop_file": crop_path,
+                    "crop_sha256": crop_hash,
+                    "crop_bytes": cropped.png.len(),
+                    "image_width": cropped.image_w,
+                    "image_height": cropped.image_h,
+                    "crop_px": [cropped.px.0, cropped.px.1, cropped.px.2, cropped.px.3],
+                    "crop_css": [crop.x, crop.y, crop.w, crop.h],
+                    "viewport_css": [crop.vw, crop.vh],
+                    "device_pixel_ratio": crop.dpr,
+                    "scroll": [crop.scroll_x, crop.scroll_y],
+                    "user_agent": crop.user_agent,
+                }),
+            )
+        })
+        .map_err(|e| discard(format!("A bizonyíték-napló bejegyzése nem sikerült: {e}")))?;
+    Ok(source)
+}
+
+#[tauri::command]
+async fn archive_screenshot(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, DbState>,
+    case_id: i64,
+    search_run_id: Option<i64>,
+    tab_id: String,
+    query: Option<String>,
+    tab_label: Option<String>,
+    crop: shot::CropPayload,
+) -> Result<Source, String> {
+    let label = browser_label(&tab_id)?;
+    let webview = app
+        .get_webview(&label)
+        .ok_or_else(|| "A böngészőfül nem található.".to_string())?;
+    let receiver = start_viewport_capture(&webview)?;
+    let json = tauri::async_runtime::spawn_blocking(move || {
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .map_err(|_| "A képernyőkép nem érkezett meg időben.".to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let full_png = shot::decode_cdp_png(&json)?;
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || store_screenshot(&db_path, case_id, search_run_id, query, tab_label, crop, full_png))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn browser_capture_text(
     app: tauri::AppHandle,
@@ -1845,6 +2031,8 @@ pub fn run() {
             save_report,
             approve_final_report,
             get_report_versions,
+            browser_crop_start,
+            archive_screenshot,
             verify_evidence,
             timestamp_evidence,
             export_evidence
@@ -2023,6 +2211,37 @@ mod tests {
         let left: i64 = conn.query_row("SELECT COUNT(*) FROM evidence_log WHERE case_id = ?1", params![a], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);
         assert_eq!(evidence::verify(&conn, b).unwrap().entries, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn screenshot_is_archived_with_hashes_files_and_chain_entry_and_goes_with_the_case() {
+        use image::ImageEncoder;
+        let (dir, path) = temp_db("shot");
+        let a = make_case(&path, "A");
+        let img = image::RgbaImage::from_fn(400, 200, |x, y| image::Rgba([(x % 256) as u8, (y % 256) as u8, 9, 255]));
+        let mut full = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut full).write_image(img.as_raw(), 400, 200, image::ExtendedColorType::Rgba8).unwrap();
+        let crop = shot::CropPayload { x: 10.0, y: 10.0, w: 100.0, h: 60.0, vw: 200.0, vh: 100.0, dpr: 2.0, scroll_x: 0.0, scroll_y: 0.0, url: "https://a.hu/x".into(), title: "Oldal".into(), user_agent: "UA".into() };
+        let source = store_screenshot(&path, a, None, Some("óradíj".into()), Some("Google".into()), crop, full.clone()).unwrap();
+        assert_eq!(source.url, "https://a.hu/x");
+        let (view, cut) = shot::sibling_paths(&source.file_path);
+        assert_eq!(fs::read(&view).unwrap(), full);
+        assert!(fs::metadata(&cut).unwrap().len() > 0);
+        let conn = get_connection(&path).unwrap();
+        let kind: String = conn.query_row("SELECT capture_kind FROM sources WHERE id = ?1", params![source.id], |r| r.get(0)).unwrap();
+        assert_eq!(kind, "kepkivagas");
+        let report = evidence::verify(&conn, a).unwrap();
+        assert!(report.ok && report.entries == 2, "{:?}", report.problems);
+        // a kivágás utólagos átírását a lánc-ellenőrzés kimutatja
+        fs::write(&cut, "hamis").unwrap();
+        assert!(evidence::verify(&conn, a).unwrap().problems.iter().any(|p| p.contains("kivágás képe megváltozott")));
+        // túl kicsi kijelölés nem hoz létre forrást
+        let tiny = shot::CropPayload { x: 0.0, y: 0.0, w: 2.0, h: 2.0, vw: 200.0, vh: 100.0, dpr: 1.0, scroll_x: 0.0, scroll_y: 0.0, url: "https://a.hu".into(), title: String::new(), user_agent: String::new() };
+        assert!(store_screenshot(&path, a, None, None, None, tiny, full).is_err());
+        drop(conn);
+        remove_case(&path, a).unwrap();
+        assert!(!Path::new(&view).exists() && !Path::new(&cut).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

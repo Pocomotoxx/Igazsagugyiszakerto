@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 
 const LABEL_PREFIX = "browser-";
 const pending = new Map();
+const cropPending = new Map();
 
 export const browser = reactive({
   tabs: [],
@@ -32,6 +33,18 @@ async function ensureListener() {
       resolver(JSON.parse(payload));
     } catch {
       resolver({ title: tab.title, url: tab.url, text: "", published: "", modified: "" });
+    }
+  });
+  await listen("browser-crop", (event) => {
+    const { label, payload } = event.payload;
+    const tab = browser.tabs.find((item) => labelOf(item) === label);
+    const settle = tab && cropPending.get(tab.id);
+    if (!settle) return;
+    cropPending.delete(tab.id);
+    try {
+      settle.resolve(JSON.parse(payload));
+    } catch {
+      settle.reject(new Error("A képkivágás válasza nem értelmezhető."));
     }
   });
   await listen("browser-title", (event) => {
@@ -158,6 +171,36 @@ export async function closeSearchTabs(group = "general") {
   // a bezárás közben nem aktiválunk másik fület (különben a lusta fülek sorra létrejönnének)
   for (const id of ids) await closeTab(id, { activateNext: false });
   if (!browser.tabs.some((tab) => tab.id === browser.activeId)) browser.activeId = null;
+}
+
+/**
+ * Képkivágás indítása: az oldalra kijelölő réteg kerül, a felhasználó húzással jelöli ki a területet.
+ * Megszakításkor (Esc) `{ cancelled: true }` az eredmény.
+ */
+export function startCrop(tabId) {
+  const tab = browser.tabs.find((item) => item.id === tabId);
+  if (!tab || !tab.created) return Promise.reject(new Error("Az oldal még nincs betöltve."));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cropPending.delete(tabId);
+      reject(new Error("A képkivágás időtúllépés miatt megszakadt."));
+    }, 180000);
+    cropPending.set(tabId, {
+      resolve: (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      reject: (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    });
+    invoke("browser_crop_start", { tabId }).catch((error) => {
+      clearTimeout(timer);
+      cropPending.delete(tabId);
+      reject(error);
+    });
+  });
 }
 
 /** Az aktív oldal megjelenített szövege és időadatai (archiváláshoz), a webview-ból kiolvasva. */

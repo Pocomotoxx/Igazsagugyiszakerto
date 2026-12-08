@@ -134,6 +134,7 @@ pub fn html_escape(value: &str) -> String {
 fn capture_label(record: &ExportRecord) -> String {
     let kind = match record.capture_kind.as_str() {
         "kijelolt_szoveg" => "kijelölt szövegrészlet (nem a teljes oldal)",
+        "kepkivagas" => "képkivágás (képernyőkép a látott nézetről)",
         "teljes_oldal" => "teljes oldal szövege",
         _ => "ismeretlen (régi rekord)",
     };

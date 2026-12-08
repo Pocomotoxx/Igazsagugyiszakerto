@@ -7,7 +7,7 @@ import SourceReviewPanel from "./components/SourceReviewPanel.vue";
 import BrowserPanel from "./components/BrowserPanel.vue";
 import HistoryPanel from "./components/HistoryPanel.vue";
 import EvidencePanel from "./components/EvidencePanel.vue";
-import { captureTab, closeSearchTabs, closeTabsNotOf, openTab as openBrowserTab } from "./browserStore.js";
+import { captureTab, closeSearchTabs, closeTabsNotOf, openTab as openBrowserTab, startCrop } from "./browserStore.js";
 import { beginOperation, CaseChangedError } from "./caseGuard.js";
 
 const allTabs = [
@@ -1164,6 +1164,42 @@ async function archiveBrowserTab(tab, selectionOnly = false) {
   }
 }
 
+async function archiveBrowserCrop(tab) {
+  if (!tab || !currentCase.value) return;
+  notice.value = "";
+  const op = beginOperation(() => currentCase.value?.id ?? null);
+  if (tab.caseId !== op.caseId) {
+    appError.value = "Ez a fül másik ügyhöz tartozik, ezért nem archiválható az aktív ügyhöz.";
+    return;
+  }
+  try {
+    notice.value = "Jelöld ki húzással a rögzítendő területet az oldalon (Esc: mégse).";
+    const crop = await startCrop(tab.id);
+    notice.value = "";
+    op.assertSame();
+    if (crop.cancelled) return;
+    const source = await api("archive_screenshot", {
+      caseId: op.caseId,
+      searchRunId: tab.runId ?? null,
+      tabId: tab.id,
+      query: rawQuery.value || null,
+      tabLabel: tab.kind === "search" ? tab.title : null,
+      crop,
+    });
+    if (op.same()) {
+      await Promise.all([loadSources(), loadAuditLogs()]);
+      notice.value = `Képkivágás archiválva: ${source.title || source.url}`;
+    }
+  } catch (error) {
+    notice.value = "";
+    if (error instanceof CaseChangedError) {
+      appError.value = "A képkivágás megszakadt, mert közben ügyet váltottál. Nem mentődött semmi.";
+      return;
+    }
+    appError.value = `A képkivágás sikertelen: ${String(error)}`;
+  }
+}
+
 async function removeSource(sourceId) {
   if (!confirm("Biztosan törlöd ezt az archivált forrást?")) return;
 
@@ -1525,6 +1561,7 @@ function tierBadgeClass(tier) {
             @toggle-platform="togglePlatform"
             @open-url="openInBrowserPanel"
             @archive="archiveBrowserTab"
+            @crop="archiveBrowserCrop"
             @error="(message) => (appError = message)"
           />
         </section>
@@ -1541,6 +1578,7 @@ function tierBadgeClass(tier) {
             @toggle-platform="togglePlatform"
             @open-url="openInBrowserPanel"
             @archive="archiveBrowserTab"
+            @crop="archiveBrowserCrop"
             @error="(message) => (appError = message)"
           />
         </section>

@@ -294,6 +294,20 @@ pub fn verify(conn: &Connection, case_id: i64) -> Result<VerifyReport, String> {
                 (_, None) => problems.push(format!("A(z) {seq}. bejegyzésből hiányzik a forrás hash-e.")),
             }
         }
+        // képkivágás: a teljes nézet és a kivágás fájlja is egyezzen a naplózott hash-sel
+        if event_type == "screenshot_captured" {
+            if let Ok(value) = serde_json::from_str::<Value>(payload) {
+                for (file_key, hash_key, name) in [("full_file", "full_sha256", "teljes nézet képe"), ("crop_file", "crop_sha256", "kivágás képe")] {
+                    let path = value.get(file_key).and_then(|v| v.as_str()).unwrap_or("");
+                    let logged = value.get(hash_key).and_then(|v| v.as_str()).unwrap_or("");
+                    match sha256_file(path) {
+                        Some(hash) if hash == logged && !logged.is_empty() => {}
+                        Some(_) => problems.push(format!("A(z) {seq}. bejegyzés {name} megváltozott.")),
+                        None => problems.push(format!("A(z) {seq}. bejegyzés {name} nem található.")),
+                    }
+                }
+            }
+        }
         prev = entry_hash.clone();
         hashes.insert(*seq, entry_hash.clone());
     }

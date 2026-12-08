@@ -21,7 +21,7 @@ const props = defineProps({
   enabledIds: { type: Array, default: () => [] },
   initialQuery: { type: String, default: "" },
 });
-const emit = defineEmits(["open-url", "archive", "error", "search", "toggle-platform"]);
+const emit = defineEmits(["open-url", "archive", "crop", "error", "search", "toggle-platform"]);
 
 const viewport = ref(null);
 const addressInput = ref("");
@@ -280,6 +280,12 @@ async function run(action) {
         :title="selectionOnly ? 'Az oldalon kijelölt szöveg archiválása az aktív ügyhöz' : 'A teljes oldal szövegének archiválása az aktív ügyhöz'"
         @click="emit('archive', activeTab, selectionOnly)"
       >⬇ Archiválás</button>
+      <button
+        class="flex h-8 items-center gap-1.5 rounded-full bg-violet-50 px-3 text-xs font-semibold text-violet-700 transition hover:bg-violet-100 disabled:opacity-30"
+        :disabled="!activeTab"
+        title="Képkivágás: az oldal látható nézetének képe és a kijelölt terület, hash-elve és naplózva, az aktív ügyhöz"
+        @click="emit('crop', activeTab)"
+      >✂ Képkivágás</button>
 
       <!-- Betöltési csík -->
       <div v-if="activeTab?.loading" class="absolute inset-x-0 bottom-0 h-0.5 overflow-hidden bg-sky-100">
