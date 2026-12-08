@@ -181,7 +181,6 @@ pub enum Native {
     GoogleNews,
     Facebook,
     Reddit,
-    X,
     YouTube,
 }
 
@@ -204,7 +203,6 @@ pub const PLATFORMS: &[Platform] = &[
     Platform { id: "duckduckgo", label: "DuckDuckGo", kind: Kind::Engine, domains: &[], native: Native::Ddg, path: "", landing: "" },
     Platform { id: "scholar", label: "Google Scholar", kind: Kind::Engine, domains: &[], native: Native::Scholar, path: "", landing: "" },
     Platform { id: "youtube", label: "YouTube", kind: Kind::Engine, domains: &[], native: Native::YouTube, path: "", landing: "" },
-    Platform { id: "x", label: "X (Twitter)", kind: Kind::Engine, domains: &[], native: Native::X, path: "", landing: "" },
     Platform { id: "facebook", label: "Facebook", kind: Kind::Site, domains: &["facebook.com"], native: Native::Facebook, path: "", landing: "" },
     Platform { id: "reddit", label: "Reddit", kind: Kind::Site, domains: &["reddit.com"], native: Native::Reddit, path: "", landing: "" },
     Platform { id: "magyar_kozlony", label: "Magyar Közlöny", kind: Kind::Site, domains: &["magyarkozlony.hu"], native: Native::None, path: "", landing: "" },
@@ -222,17 +220,6 @@ pub fn enabled(enabled_ids: &[String], id: &str) -> bool {
 
 fn enc(value: &str) -> String {
     crate::url_encode(value)
-}
-
-fn years_as_dates(parsed: &ParsedQuery) -> String {
-    let mut out = String::new();
-    if let Some(from) = parsed.year_from {
-        out.push_str(&format!(" since:{from}-01-01"));
-    }
-    if let Some(to) = parsed.year_to {
-        out.push_str(&format!(" until:{to}-12-31"));
-    }
-    out
 }
 
 /// A platform saját keresőjének URL-je, a platformra igazított lekérdezéssel.
@@ -260,10 +247,6 @@ pub fn native_url(native: Native, original: &str, parsed: &ParsedQuery) -> Optio
         }
         Native::Facebook => format!("https://www.facebook.com/search/posts/?q={}", enc(&plain)),
         Native::Reddit => format!("https://www.reddit.com/search/?q={}", enc(&plain)),
-        Native::X => format!(
-            "https://x.com/search?src=typed_query&f=live&q={}",
-            enc(&format!("{ops}{}", years_as_dates(parsed)))
-        ),
         Native::YouTube => format!("https://www.youtube.com/results?search_query={}", enc(&plain)),
     })
 }
@@ -305,13 +288,12 @@ pub fn google_site_url(platform: &Platform, parsed: &ParsedQuery) -> String {
     format!("https://www.google.com/search?q={}", enc(query.trim()))
 }
 
-/// Böngészőfülben nyitandó cím egy platformhoz. A bejelentkezést kérő platformok (Facebook, X)
+/// Böngészőfülben nyitandó cím egy platformhoz. A bejelentkezést kérő platformok (Facebook)
 /// domainre szűkített Google-keresésen át nyílnak, így a találatok bejelentkezés nélkül is látszanak.
 pub fn tab_url(platform: &Platform, original: &str, parsed: &ParsedQuery) -> Option<String> {
     match platform.id {
-        "facebook" | "x" => {
-            let domains: &[&str] = if platform.id == "x" { &["x.com", "twitter.com"] } else { platform.domains };
-            let sites = domains.iter().map(|d| format!("site:{d}")).collect::<Vec<_>>().join(" OR ");
+        "facebook" => {
+            let sites = platform.domains.iter().map(|d| format!("site:{d}")).collect::<Vec<_>>().join(" OR ");
             let query = format!("{} ({sites}){}", parsed.with_operators(), google_years(parsed));
             Some(format!("https://www.google.com/search?q={}&hl=hu&gl=hu", enc(query.trim())))
         }
@@ -388,9 +370,6 @@ mod tests {
     fn native_urls_are_adapted_per_platform() {
         let original = "óradíj \"szakértői díj\" -hirdetés 2020..2022";
         let p = parse_query(original);
-        let x = native_url(Native::X, original, &p).unwrap();
-        assert!(x.contains("since%3A2020-01-01"), "{x}");
-        assert!(x.contains("until%3A2022-12-31"), "{x}");
         let scholar = native_url(Native::Scholar, original, &p).unwrap();
         assert!(scholar.contains("as_ylo=2020") && scholar.contains("as_yhi=2022"));
         let fb = native_url(Native::Facebook, original, &p).unwrap();
@@ -421,8 +400,7 @@ mod tests {
         let by_id = |id: &str| tabs.iter().find(|t| t.id == id).map(|t| t.url.clone()).unwrap_or_default();
         let fb = by_id("facebook");
         assert!(fb.contains("google.com/search") && fb.contains("site%3Afacebook.com"), "{fb}");
-        let x = by_id("x");
-        assert!(x.contains("google.com/search") && x.contains("site%3Ax.com"), "{x}");
+        assert!(!tabs.iter().any(|t| t.id == "x"));
         assert!(by_id("google_hirek").contains("tbm=nws"));
         assert!(by_id("reddit").contains("reddit.com/search"));
         assert!(by_id("magyar_kozlony").contains("magyarkozlony.hu"));
