@@ -101,3 +101,14 @@ Az ötletek egy része a Crucix (AGPL-3.0) nyílt forráskódú projektből szá
 - **Archiválás kijelölt szöveggel:** a böngészőpanelben a „Csak a kijelölt szöveg" pipa (alapból bekapcsolva) esetén csak az oldalon kijelölt szöveg kerül az archívumba; a rögzítés módja (kijelölt részlet / teljes oldal) és a 20 000 karakteres csonkolás ténye a rekordban, az exportban és a kiadási záradékban is szerepel. Kijelölés nélkül a program nem ment semmit.
 - **Tervezet és végleges kiadás:** a riport-tervezet szabadon exportálható, de a fájl „TERVEZET – nem végleges kiadás" jelölést kap. A **végleges kiadás** csak mentett, „véglegesített" ügyállapotból készülhet, a szakértő saját jóváhagyásával (név). A háttérrendszer érvényesíti a szabályokat: van végleges konklúzió, „igen" véglegesíthetőség, nincs nyitott kérdés, van felhasználhatónak jelölt forrás, a felhasználható forrásokhoz van bizonyítási kivonat, a validált forrásokhoz ellenőrzési metaadat, és az archivált fájlok SHA-256 értéke egyezik a rögzítettel. A kiadott verzió **változtathatatlan** (adatbázis-trigger), ügyállapot-pillanatképet (mellékletek és értékelések pontos változata) és kiadási záradékot (verzió, jóváhagyó, időpont, pillanatkép-hash) tartalmaz.
 - **Tesztek:** `cargo test --lib` (47 teszt, köztük két mintaügy végigvitele) és `npm run test:web` (az audit 1. és 2. hibáját bizonyító ügyváltásos és véglegesítési próbák).
+
+## Bizonyíték-napló (aláírt lánc és időbélyeg)
+
+Minden rögzítés (forrás archiválása, keresési futam) egy **hozzáfűzhető naplóbejegyzés** az Archívum fülön látható *Bizonyíték-naplóban*:
+
+- A bejegyzés rögzíti az URL-t, az eredeti címet, a tartalom és az archivált fájl SHA-256 hash-ét, a rögzítés módját (teljes oldal / kijelölés, csonkolás), az oldal közzétételi és módosítási idejét, a keresőszöveget és a platformot, a helyi és UTC időt, az app verzióját és az operációs rendszert.
+- Minden bejegyzés tartalmazza az **előző bejegyzés hash-ét** (hash-lánc) és **ed25519 aláírást** kap. A módosítás, törlés vagy átrendezés a **Lánc ellenőrzése** gombbal kiderül (az archivált fájlok hash-ét is újraszámolja). Az adatbázis triggerei is tiltják a módosítást.
+- A **TSA-időbélyeg** (RFC 3161) a lánc fejének hash-ére kér független időpontot. Csak `http://` című szolgáltatót fogad el. Az alapértelmezett ingyenes szolgáltató **nem minősített**; minősített (eIDAS) szolgáltató címe is megadható.
+- Az **Exportálás** JSON-t és `.tsr` fájlokat ír, benne a nyilvános kulccsal és a hash-szabállyal, így a napló az alkalmazás nélkül is ellenőrizhető.
+
+Korlátok: a helyi kulcs (`irbr_signing.key`, az adatbázis mellett) az integritást védi, az aláíró személyét nem igazolja. Az alkalmazás a TSA válaszából a lenyomat- és nonce-egyezést ellenőrzi, a TSA aláírásának tanúsítványláncát nem; ezt az exportált `.tsr` fájlon `openssl ts -verify` végzi. A kártyás (minősített) aláírás külön, későbbi lépés.
