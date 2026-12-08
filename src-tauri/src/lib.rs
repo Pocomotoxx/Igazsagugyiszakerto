@@ -7,6 +7,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use tauri::{Emitter, Manager};
 
+mod evidence;
 mod export;
 mod history;
 mod integrity;
@@ -285,7 +286,7 @@ const REPORT_VERSIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS report_versions (
     UNIQUE(case_id, version)
 )";
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// true, ha a `table` tartalmazza a `column` oszlopot. A `table`/`column`
 /// kizárólag kódban rögzített literál lehet (nincs felhasználói input) → nincs SQLi.
@@ -382,6 +383,9 @@ fn migrate_schema(conn: &Connection) -> Result<(), String> {
     // a régi, ellentmondó rekordokat nem javítjuk, hanem auditbejegyzésben felsoroljuk
     let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     integrity::log_legacy_mismatches(conn, &timestamp)?;
+
+    // v4: aláírt, láncolt bizonyíték-napló és időbélyegek
+    evidence::install_schema(conn)?;
 
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|e| e.to_string())?;
@@ -680,6 +684,7 @@ fn remove_case(db_path: &str, id: i64) -> Result<String, String> {
         .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM sources WHERE case_id = ?1", params![id])
         .map_err(|e| e.to_string())?;
+    evidence::delete_case_rows(&tx, id)?;
     tx.execute("DELETE FROM audit_logs WHERE case_id = ?1", params![id])
         .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM search_runs WHERE case_id = ?1", params![id])
@@ -905,6 +910,38 @@ fn get_search_runs(
 }
 
 #[tauri::command]
+fn verify_evidence(state: tauri::State<'_, DbState>, case_id: i64) -> Result<evidence::VerifyReport, String> {
+    let conn = get_connection(&state.db_path)?;
+    integrity::ensure_case_exists(&conn, case_id)?;
+    evidence::verify(&conn, case_id)
+}
+
+#[tauri::command]
+async fn timestamp_evidence(
+    state: tauri::State<'_, DbState>,
+    case_id: i64,
+    tsa_url: String,
+) -> Result<evidence::TimestampInfo, String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = get_connection(&db_path)?;
+        integrity::ensure_case_exists(&conn, case_id)?;
+        let info = evidence::timestamp_head(&conn, case_id, tsa_url.trim())?;
+        log_action(&db_path, case_id, "evidence_timestamp", tsa_url.trim(), &format!("Időbélyeg a(z) {}. bejegyzésig, a TSA ideje: {}", info.head_seq, info.gen_time))?;
+        Ok(info)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn export_evidence(state: tauri::State<'_, DbState>, case_id: i64) -> Result<String, String> {
+    let conn = get_connection(&state.db_path)?;
+    integrity::ensure_case_exists(&conn, case_id)?;
+    evidence::export_package(&conn, case_id, &archive_dir_for(&state.db_path))
+}
+
+#[tauri::command]
 fn record_search_run(
     state: tauri::State<'_, DbState>,
     case_id: i64,
@@ -937,9 +974,30 @@ fn record_search_run(
     .map_err(|e| e.to_string())?;
 
     let new_id = conn.last_insert_rowid();
+    let urls: Vec<serde_json::Value> = results
+        .as_ref()
+        .map(|list| list.iter().map(|r| serde_json::json!({"url": r.url, "title": r.title})).collect())
+        .unwrap_or_default();
     if let Some(results) = results {
         history::save_run_results(&conn, new_id, &results)?;
     }
+    evidence::load_or_create_key(&state.db_path).and_then(|key| {
+        evidence::append(
+            &conn,
+            &key,
+            case_id,
+            "search_run",
+            None,
+            serde_json::json!({
+                "search_run_id": new_id,
+                "query": base_query,
+                "engine": engine,
+                "plan_count": plan_count,
+                "result_count": result_count,
+                "opened": urls,
+            }),
+        )
+    })?;
     log_action(
         &state.db_path,
         case_id,
@@ -1165,6 +1223,35 @@ pub fn store_source(db_path: &str, input: ArchiveInput) -> Result<Source, String
     }
 
     let new_id = conn.last_insert_rowid();
+    // aláírt, láncolt bizonyíték-bejegyzés; ha nem írható, a rögzítés sem marad meg félig
+    let run_info: Option<(String, String)> = search_run_id.and_then(|rid| {
+        conn.query_row("SELECT base_query, engine FROM search_runs WHERE id = ?1", params![rid], |r| Ok((r.get(0)?, r.get(1)?))).ok()
+    });
+    let evidence_payload = serde_json::json!({
+        "source_id": new_id,
+        "url": url,
+        "original_url": original_url,
+        "title": title,
+        "content_sha256": hash_hex,
+        "content_bytes": content.len(),
+        "file": file_path_str,
+        "capture_kind": capture_kind,
+        "capture_truncated": capture_truncated,
+        "published_at": published_at,
+        "modified_at": modified_at,
+        "time_source": time_source,
+        "archive_kind": archive_kind,
+        "search_run_id": search_run_id,
+        "query": run_info.as_ref().map(|r| r.0.clone()),
+        "engine": run_info.as_ref().map(|r| r.1.clone()),
+    });
+    let logged = evidence::load_or_create_key(db_path)
+        .and_then(|key| evidence::append(&conn, &key, case_id, "source_archived", Some(new_id), evidence_payload));
+    if let Err(error) = logged {
+        let _ = conn.execute("DELETE FROM sources WHERE id = ?1", params![new_id]);
+        let _ = fs::remove_file(&file_path);
+        return Err(format!("A bizonyíték-napló bejegyzése nem sikerült, a forrás nem lett archiválva: {error}"));
+    }
     log_action(
         db_path,
         case_id,
@@ -1757,7 +1844,10 @@ pub fn run() {
             compare_search_runs,
             save_report,
             approve_final_report,
-            get_report_versions
+            get_report_versions,
+            verify_evidence,
+            timestamp_evidence,
+            export_evidence
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1908,6 +1998,31 @@ mod tests {
         let unique: std::collections::HashSet<_> = paths.iter().collect();
         assert_eq!(unique.len(), paths.len(), "minden forrásnak saját fájlja van");
         assert_eq!(fs::read_to_string(&first.file_path).unwrap(), "egy");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archiving_writes_a_verifiable_signed_chain_and_it_goes_with_the_case() {
+        let (dir, path) = temp_db("evidence");
+        let a = make_case(&path, "A");
+        let b = make_case(&path, "B");
+        let run = make_run(&path, a);
+        let first = store_source(&path, input(a, Some(run), "első")).unwrap();
+        store_source(&path, input(a, None, "második")).unwrap();
+        store_source(&path, input(b, None, "másik ügy")).unwrap();
+        let conn = get_connection(&path).unwrap();
+        let report = evidence::verify(&conn, a).unwrap();
+        assert!(report.ok && report.entries == 2, "{:?}", report.problems);
+        assert_eq!(evidence::verify(&conn, b).unwrap().entries, 1, "az ügyek láncai külön élnek");
+        // az archivált fájl utólagos átírását a lánc-ellenőrzés kimutatja
+        fs::write(&first.file_path, "átírt").unwrap();
+        assert!(!evidence::verify(&conn, a).unwrap().ok);
+        drop(conn);
+        remove_case(&path, a).unwrap();
+        let conn = get_connection(&path).unwrap();
+        let left: i64 = conn.query_row("SELECT COUNT(*) FROM evidence_log WHERE case_id = ?1", params![a], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+        assert_eq!(evidence::verify(&conn, b).unwrap().entries, 1);
         let _ = fs::remove_dir_all(&dir);
     }
 

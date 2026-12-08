@@ -6,6 +6,7 @@ import HelpTooltip from "./components/HelpTooltip.vue";
 import SourceReviewPanel from "./components/SourceReviewPanel.vue";
 import BrowserPanel from "./components/BrowserPanel.vue";
 import HistoryPanel from "./components/HistoryPanel.vue";
+import EvidencePanel from "./components/EvidencePanel.vue";
 import { captureTab, closeSearchTabs, closeTabsNotOf, openTab as openBrowserTab } from "./browserStore.js";
 import { beginOperation, CaseChangedError } from "./caseGuard.js";
 
@@ -1553,6 +1554,7 @@ function tierBadgeClass(tier) {
         </section>
 
         <section v-else-if="currentTab === 'archive'" class="glass rounded-[28px] p-6">
+          <EvidencePanel :case-id="currentCase?.id ?? null" @error="(message) => (appError = message)" />
           <div class="flex items-start justify-between gap-4">
             <div>
               <div class="flex items-center gap-3">
