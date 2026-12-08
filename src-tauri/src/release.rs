@@ -230,6 +230,7 @@ fn clause(version: i64, approver: &str, approved_at: &str, snapshot_hash: &str, 
             source["sha256"].as_str().unwrap_or(""),
             match source["capture_kind"].as_str().unwrap_or("") {
                 "kijelolt_szoveg" => "kijelölt szövegrészlet",
+                "kepkivagas" => "képkivágás (képernyőkép)",
                 "teljes_oldal" => "teljes oldal",
                 _ => "ismeretlen",
             },
