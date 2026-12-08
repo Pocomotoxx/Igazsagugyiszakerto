@@ -21,6 +21,8 @@ const report = ref(null);
 const busy = ref("");
 const exportedPath = ref("");
 const stamp = ref(null);
+const signed = ref(null);
+const signatureChecks = ref(null);
 
 watch(
   () => props.caseId,
@@ -28,6 +30,8 @@ watch(
     report.value = null;
     exportedPath.value = "";
     stamp.value = null;
+    signed.value = null;
+    signatureChecks.value = null;
   },
 );
 
@@ -64,6 +68,21 @@ const requestStamp = () =>
     }
   });
 
+const signWithCard = () =>
+  run("sign", async (caseId) => {
+    const result = await invoke("sign_evidence_with_card", { caseId });
+    if (caseId === props.caseId) {
+      signed.value = result;
+      report.value = await invoke("verify_evidence", { caseId });
+    }
+  });
+
+const checkSignatures = () =>
+  run("checksig", async (caseId) => {
+    const result = await invoke("verify_card_signatures", { caseId });
+    if (caseId === props.caseId) signatureChecks.value = result;
+  });
+
 const exportLog = () =>
   run("export", async (caseId) => {
     const path = await invoke("export_evidence", { caseId });
@@ -80,6 +99,9 @@ const exportLog = () =>
         <button class="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold hover:border-slate-300 disabled:opacity-50" :disabled="!caseId || !!busy" @click="verify">
           {{ busy === "verify" ? "Ellenőrzés…" : "Lánc ellenőrzése" }}
         </button>
+        <button class="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold hover:border-slate-300 disabled:opacity-50" :disabled="!caseId || !!busy" @click="checkSignatures">
+          {{ busy === "checksig" ? "Ellenőrzés…" : "Aláírások ellenőrzése" }}
+        </button>
         <button class="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold hover:border-slate-300 disabled:opacity-50" :disabled="!caseId || !!busy" @click="exportLog">
           {{ busy === "export" ? "Exportálás…" : "Exportálás (JSON + .tsr)" }}
         </button>
@@ -93,6 +115,25 @@ const exportLog = () =>
         {{ busy === "stamp" ? "Kérés…" : "Időbélyeg kérése" }}
       </button>
     </div>
+
+    <div class="mt-3 flex flex-wrap items-center gap-2">
+      <button class="rounded-full bg-violet-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-violet-600 disabled:opacity-50" :disabled="!caseId || !!busy" @click="signWithCard">
+        {{ busy === "sign" ? "Aláírás…" : "Aláírás kártyával" }}
+      </button>
+      <span class="text-xs text-slate-500">Tedd be a kártyát (vagy csatlakoztasd a tokent); a tanúsítványt és a PIN-t a Windows kéri be.</span>
+    </div>
+
+    <div v-if="signed" class="mt-2 rounded-xl bg-violet-50 px-3 py-2 text-xs text-violet-900">
+      A napló aláírva a(z) {{ signed.head_seq }}. bejegyzésig. Aláíró: {{ signed.signer.subject }} (kibocsátó: {{ signed.signer.issuer }}).
+      <div class="break-all text-slate-600">Fájlok: {{ signed.json_path }} és {{ signed.signature_path }}</div>
+    </div>
+
+    <ul v-if="signatureChecks" class="mt-2 grid gap-1 text-xs">
+      <li v-if="signatureChecks.length === 0" class="text-slate-600">Ebben az ügyben még nincs kártyás aláírás.</li>
+      <li v-for="check in signatureChecks" :key="check.seq" :class="check.ok ? 'text-emerald-700' : 'text-rose-700'">
+        {{ check.seq }}. bejegyzés · {{ check.signed_at }} · {{ check.message }}
+      </li>
+    </ul>
 
     <div v-if="stamp" class="mt-2 rounded-xl bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
       Időbélyeg rögzítve a(z) {{ stamp.head_seq }}. bejegyzésig. A szolgáltató ideje: {{ stamp.gen_time }}.
@@ -117,8 +158,10 @@ const exportLog = () =>
     </div>
 
     <p class="mt-3 text-[11px] leading-relaxed text-slate-500">
-      A helyi aláírókulcs a naplót védi a módosítás ellen, de a szakértő személyét nem igazolja. Az időbélyeg szolgáltatója nem
-      feltétlenül minősített; az .tsr fájl aláírását az exportált JSON-ban leírt módon (OpenSSL) külön kell ellenőrizni.
+      A helyi aláírókulcs a naplót védi a módosítás ellen, de a szakértő személyét nem igazolja; a személyt a kártyás aláírás
+      köti a naplóhoz. Az aláírás tanúsítványának megbízhatóságát (lánc, visszavonás) az alkalmazás nem vizsgálja. Az időbélyeg
+      szolgáltatója nem feltétlenül minősített; az .tsr fájl aláírását az exportált JSON-ban leírt módon (OpenSSL) külön kell ellenőrizni.
+      Javasolt sorrend: rögzítések, Aláírás kártyával, majd Időbélyeg kérése (így az időbélyeg az aláírás bejegyzését is lefedi).
     </p>
   </div>
 </template>
