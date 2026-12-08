@@ -102,7 +102,9 @@ pub fn load_or_create_key(db_path: &str) -> Result<SigningKey, String> {
         let array: [u8; 32] = bytes.try_into().map_err(|_| "A kulcsfájl hossza hibás.".to_string())?;
         return Ok(SigningKey::from_bytes(&array));
     }
-    let key = SigningKey::generate(&mut rand_core::OsRng);
+    let mut secret = [0u8; 32];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut secret);
+    let key = SigningKey::from_bytes(&secret);
     std::fs::write(&path, hex::encode(key.to_bytes())).map_err(|e| format!("A kulcsfájl nem írható: {e}"))?;
     Ok(key)
 }
