@@ -10,7 +10,8 @@
     "tauri": "tauri",
     "portable:build": "powershell -ExecutionPolicy Bypass -File scripts/build-portable.ps1",
     "portable:check": "powershell -ExecutionPolicy Bypass -File scripts/check-desktop-prereqs.ps1",
-    "test:web": "node --test test/case-isolation.test.mjs src/caseGuard.test.js"
+    "test:web": "node --test test/case-isolation.test.mjs src/caseGuard.test.js",
+    "audit:rust": "node scripts/audit-rust.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
