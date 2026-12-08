@@ -7,11 +7,13 @@ use std::path::Path;
 use std::path::PathBuf;
 use tauri::{Emitter, Manager};
 
+mod cdp;
 mod evidence;
 mod export;
 mod history;
 mod integrity;
 mod platforms;
+mod pdfcap;
 mod provenance;
 mod shot;
 mod release;
@@ -715,6 +717,7 @@ fn remove_case(db_path: &str, id: i64) -> Result<String, String> {
         let (view, cut) = shot::sibling_paths(path);
         let _ = fs::remove_file(view);
         let _ = fs::remove_file(cut);
+        let _ = fs::remove_file(pdfcap::pdf_path(path));
         match fs::remove_file(path) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -806,6 +809,7 @@ fn delete_source(state: tauri::State<'_, DbState>, id: i64) -> Result<String, St
             let (view, cut) = shot::sibling_paths(&file_path);
             let _ = fs::remove_file(view);
             let _ = fs::remove_file(cut);
+            let _ = fs::remove_file(pdfcap::pdf_path(&file_path));
             match fs::remove_file(&file_path) {
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1151,6 +1155,7 @@ pub fn store_source(db_path: &str, input: ArchiveInput) -> Result<Source, String
         Some("teljes_oldal") => "teljes_oldal".to_string(),
         Some("kijelolt_szoveg") => "kijelolt_szoveg".to_string(),
         Some("kepkivagas") => "kepkivagas".to_string(),
+        Some("pdf_mentes") => "pdf_mentes".to_string(),
         _ => String::new(),
     };
     let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -1581,47 +1586,6 @@ async fn browser_crop_start(app: tauri::AppHandle, tab_id: String) -> Result<(),
     webview.eval(shot::CROP_SCRIPT).map_err(|e| e.to_string())
 }
 
-/// A fül teljes látható nézetének PNG-je (DevTools `Page.captureScreenshot`). A válasz egy csatornán
-/// érkezik, mert a WebView2 a főszálon hívja vissza; azt nem blokkolhatjuk.
-#[cfg(windows)]
-fn start_viewport_capture(webview: &tauri::Webview) -> Result<std::sync::mpsc::Receiver<Result<String, String>>, String> {
-    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
-    use windows::core::HSTRING;
-    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
-    webview
-        .with_webview(move |platform| {
-            let controller = platform.controller();
-            let started = unsafe {
-                controller.CoreWebView2().map_err(|e| e.to_string()).and_then(|core| {
-                    let done = tx.clone();
-                    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |error, json: String| {
-                        let _ = done.send(match error {
-                            Ok(()) => Ok(json),
-                            Err(e) => Err(e.to_string()),
-                        });
-                        Ok(())
-                    }));
-                    core.CallDevToolsProtocolMethod(
-                        &HSTRING::from("Page.captureScreenshot"),
-                        &HSTRING::from(r#"{"format":"png","fromSurface":true}"#),
-                        &handler,
-                    )
-                    .map_err(|e| e.to_string())
-                })
-            };
-            if let Err(error) = started {
-                let _ = tx.send(Err(error));
-            }
-        })
-        .map_err(|e| e.to_string())?;
-    Ok(rx)
-}
-
-#[cfg(not(windows))]
-fn start_viewport_capture(_webview: &tauri::Webview) -> Result<std::sync::mpsc::Receiver<Result<String, String>>, String> {
-    Err("A képkivágás csak Windows alatt érhető el.".to_string())
-}
-
 /// Képkivágás archiválása: a teljes látható nézet (eredeti) és a kijelölt kivágás, mindkettő
 /// hash-elve, a forrással és a bizonyíték-naplóval együtt.
 fn store_screenshot(
@@ -1731,17 +1695,144 @@ async fn archive_screenshot(
     let webview = app
         .get_webview(&label)
         .ok_or_else(|| "A böngészőfül nem található.".to_string())?;
-    let receiver = start_viewport_capture(&webview)?;
-    let json = tauri::async_runtime::spawn_blocking(move || {
-        receiver
-            .recv_timeout(std::time::Duration::from_secs(20))
-            .map_err(|_| "A képernyőkép nem érkezett meg időben.".to_string())?
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    let full_png = shot::decode_cdp_png(&json)?;
+    let receiver = cdp::start_chain(
+        &webview,
+        vec![cdp::CdpStep::new("Page.captureScreenshot", r#"{"format":"png","fromSurface":true}"#, true)],
+    )?;
+    let results = tauri::async_runtime::spawn_blocking(move || cdp::wait(receiver))
+        .await
+        .map_err(|e| e.to_string())??;
+    let full_png = shot::decode_cdp_png(results.first().ok_or("A böngésző nem adott vissza képet.")?)?;
     let db_path = state.db_path.clone();
     tauri::async_runtime::spawn_blocking(move || store_screenshot(&db_path, case_id, search_run_id, query, tab_label, crop, full_png))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// PDF-mentés archiválása: a PDF fájl, a forrásrekord és az aláírt naplóbejegyzés együtt.
+fn store_pdf(
+    db_path: &str,
+    case_id: i64,
+    search_run_id: Option<i64>,
+    query: Option<String>,
+    tab_label: Option<String>,
+    meta: pdfcap::PageMeta,
+    pdf: Vec<u8>,
+    token: String,
+    captured_utc: String,
+) -> Result<Source, String> {
+    let pdf_hash = shot::sha256_hex(&pdf);
+    let title = if meta.title.trim().is_empty() { meta.url.clone() } else { meta.title.clone() };
+    let content = [
+        format!("Cím: {title}"),
+        format!("URL: {}", meta.url),
+        format!("Fül: {}", tab_label.clone().unwrap_or_else(|| "kézzel megnyitott oldal".into())),
+        format!("Lekérdezés: {}", query.clone().unwrap_or_default()),
+        "Forrás: beépített böngésző, az oldal PDF-je a felhasználó által látott (képernyő) nézetből".to_string(),
+        "Rögzítés módja: PDF-MENTÉS (minden oldalon fejléc: URL, cím; lábléc: rögzítési token, UTC idő)".to_string(),
+        format!("Rögzítési token: {token}"),
+        format!("Rögzítés ideje (UTC): {captured_utc}"),
+        format!("PDF: {} bájt, SHA-256 {pdf_hash}", pdf.len()),
+    ]
+    .join("\n");
+    let source = store_source(
+        db_path,
+        ArchiveInput {
+            case_id,
+            search_run_id,
+            title: title.clone(),
+            url: meta.url.clone(),
+            tier: 3,
+            content,
+            published_at: None,
+            modified_at: None,
+            time_source: None,
+            capture_kind: Some("pdf_mentes".into()),
+            capture_truncated: false,
+        },
+    )?;
+    let pdf_file = pdfcap::pdf_path(&source.file_path);
+    let discard = |reason: String| -> String {
+        let _ = fs::remove_file(&pdf_file);
+        if let Ok(conn) = get_connection(db_path) {
+            let _ = conn.execute("DELETE FROM sources WHERE id = ?1", params![source.id]);
+        }
+        let _ = fs::remove_file(&source.file_path);
+        reason
+    };
+    shot::write_new(&pdf_file, &pdf).map_err(|e| discard(format!("A PDF nem írható: {e}")))?;
+    let conn = get_connection(db_path)?;
+    evidence::load_or_create_key(db_path)
+        .and_then(|key| {
+            evidence::append(
+                &conn,
+                &key,
+                case_id,
+                "pdf_captured",
+                Some(source.id),
+                serde_json::json!({
+                    "source_id": source.id,
+                    "url": meta.url,
+                    "title": title,
+                    "query": query,
+                    "tab": tab_label,
+                    "token": token,
+                    "captured_utc": captured_utc,
+                    "pdf_file": pdf_file,
+                    "pdf_sha256": pdf_hash,
+                    "pdf_bytes": pdf.len(),
+                    "media": "screen",
+                    "paper": "A4",
+                    "page_last_modified": meta.last_modified,
+                    "user_agent": meta.user_agent,
+                }),
+            )
+        })
+        .map_err(|e| discard(format!("A bizonyíték-napló bejegyzése nem sikerült: {e}")))?;
+    Ok(source)
+}
+
+#[tauri::command]
+async fn archive_pdf(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, DbState>,
+    case_id: i64,
+    search_run_id: Option<i64>,
+    tab_id: String,
+    query: Option<String>,
+    tab_label: Option<String>,
+) -> Result<Source, String> {
+    let label = browser_label(&tab_id)?;
+    let webview = app
+        .get_webview(&label)
+        .ok_or_else(|| "A böngészőfül nem található.".to_string())?;
+    let now = chrono::Utc::now();
+    let mut random = [0u8; 4];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
+    let token = pdfcap::make_token(case_id, now, u32::from_be_bytes(random));
+    let captured_utc = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let evaluate = serde_json::json!({"expression": pdfcap::META_EXPRESSION, "returnByValue": true}).to_string();
+    // az oldalt a látott (képernyő) nézetben nyomtatjuk, nem a nyomtatási stíluslappal
+    let receiver = cdp::start_chain(
+        &webview,
+        vec![
+            cdp::CdpStep::new("Runtime.evaluate", &evaluate, true),
+            cdp::CdpStep::new("Emulation.setEmulatedMedia", r#"{"media":"screen"}"#, false),
+            cdp::CdpStep::new("Page.printToPDF", &pdfcap::print_params(&token, &captured_utc), true),
+            cdp::CdpStep::new("Emulation.setEmulatedMedia", r#"{"media":""}"#, false),
+        ],
+    )?;
+    let results = tauri::async_runtime::spawn_blocking(move || cdp::wait(receiver))
+        .await
+        .map_err(|e| e.to_string())??;
+    let (meta_json, pdf_json) = match results.as_slice() {
+        [a, b] => (a.clone(), b.clone()),
+        _ => return Err("A böngésző válasza hiányos.".to_string()),
+    };
+    let meta = pdfcap::parse_meta(&meta_json)?;
+    let pdf = pdfcap::decode_pdf(&pdf_json)?;
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || store_pdf(&db_path, case_id, search_run_id, query, tab_label, meta, pdf, token, captured_utc))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -2033,6 +2124,7 @@ pub fn run() {
             get_report_versions,
             browser_crop_start,
             archive_screenshot,
+            archive_pdf,
             verify_evidence,
             timestamp_evidence,
             export_evidence
@@ -2242,6 +2334,27 @@ mod tests {
         drop(conn);
         remove_case(&path, a).unwrap();
         assert!(!Path::new(&view).exists() && !Path::new(&cut).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pdf_is_archived_with_token_hash_file_and_chain_entry_and_goes_with_the_case() {
+        let (dir, path) = temp_db("pdf");
+        let a = make_case(&path, "A");
+        let meta = pdfcap::PageMeta { url: "https://a.hu/cikk".into(), title: "Cikk".into(), user_agent: "UA".into(), last_modified: String::new() };
+        let pdf = b"%PDF-1.7 teszt tartalom".to_vec();
+        let source = store_pdf(&path, a, None, Some("óradíj".into()), Some("Google".into()), meta, pdf.clone(), "IRBR-1-TOKEN".into(), "2026-12-08T21:30:05Z".into()).unwrap();
+        assert!(source.content.contains("IRBR-1-TOKEN") && source.content.contains(&shot::sha256_hex(&pdf)));
+        let file = pdfcap::pdf_path(&source.file_path);
+        assert_eq!(fs::read(&file).unwrap(), pdf);
+        let conn = get_connection(&path).unwrap();
+        let report = evidence::verify(&conn, a).unwrap();
+        assert!(report.ok && report.entries == 2, "{:?}", report.problems);
+        fs::write(&file, b"%PDF-1.7 atirt").unwrap();
+        assert!(evidence::verify(&conn, a).unwrap().problems.iter().any(|p| p.contains("PDF-je megváltozott")));
+        drop(conn);
+        remove_case(&path, a).unwrap();
+        assert!(!Path::new(&file).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

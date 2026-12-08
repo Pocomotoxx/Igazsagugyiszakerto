@@ -1200,6 +1200,41 @@ async function archiveBrowserCrop(tab) {
   }
 }
 
+async function archiveBrowserPdf(tab) {
+  if (!tab || !currentCase.value) return;
+  notice.value = "";
+  const op = beginOperation(() => currentCase.value?.id ?? null);
+  if (tab.caseId !== op.caseId) {
+    appError.value = "Ez a fül másik ügyhöz tartozik, ezért nem archiválható az aktív ügyhöz.";
+    return;
+  }
+  if (!tab.created) {
+    appError.value = "Az oldal még nincs betöltve.";
+    return;
+  }
+  try {
+    notice.value = "PDF készül az oldalról…";
+    const source = await api("archive_pdf", {
+      caseId: op.caseId,
+      searchRunId: tab.runId ?? null,
+      tabId: tab.id,
+      query: rawQuery.value || null,
+      tabLabel: tab.kind === "search" ? tab.title : null,
+    });
+    notice.value = "";
+    op.assertSame();
+    await Promise.all([loadSources(), loadAuditLogs()]);
+    notice.value = `PDF archiválva: ${source.title || source.url}`;
+  } catch (error) {
+    notice.value = "";
+    if (error instanceof CaseChangedError) {
+      appError.value = "A PDF-mentés közben ügyet váltottál; a PDF az eredeti ügyhöz mentődött.";
+      return;
+    }
+    appError.value = `A PDF-mentés sikertelen: ${String(error)}`;
+  }
+}
+
 async function removeSource(sourceId) {
   if (!confirm("Biztosan törlöd ezt az archivált forrást?")) return;
 
@@ -1562,6 +1597,7 @@ function tierBadgeClass(tier) {
             @open-url="openInBrowserPanel"
             @archive="archiveBrowserTab"
             @crop="archiveBrowserCrop"
+            @pdf="archiveBrowserPdf"
             @error="(message) => (appError = message)"
           />
         </section>
@@ -1579,6 +1615,7 @@ function tierBadgeClass(tier) {
             @open-url="openInBrowserPanel"
             @archive="archiveBrowserTab"
             @crop="archiveBrowserCrop"
+            @pdf="archiveBrowserPdf"
             @error="(message) => (appError = message)"
           />
         </section>
