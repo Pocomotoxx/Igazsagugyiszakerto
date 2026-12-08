@@ -231,6 +231,7 @@ fn clause(version: i64, approver: &str, approved_at: &str, snapshot_hash: &str, 
             match source["capture_kind"].as_str().unwrap_or("") {
                 "kijelolt_szoveg" => "kijelölt szövegrészlet",
                 "kepkivagas" => "képkivágás (képernyőkép)",
+                "pdf_mentes" => "PDF-mentés",
                 "teljes_oldal" => "teljes oldal",
                 _ => "ismeretlen",
             },

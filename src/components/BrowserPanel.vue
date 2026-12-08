@@ -21,7 +21,7 @@ const props = defineProps({
   enabledIds: { type: Array, default: () => [] },
   initialQuery: { type: String, default: "" },
 });
-const emit = defineEmits(["open-url", "archive", "crop", "error", "search", "toggle-platform"]);
+const emit = defineEmits(["open-url", "archive", "crop", "pdf", "error", "search", "toggle-platform"]);
 
 const viewport = ref(null);
 const addressInput = ref("");
@@ -286,6 +286,12 @@ async function run(action) {
         title="Képkivágás: az oldal látható nézetének képe és a kijelölt terület, hash-elve és naplózva, az aktív ügyhöz"
         @click="emit('crop', activeTab)"
       >✂ Képkivágás</button>
+      <button
+        class="flex h-8 items-center gap-1.5 rounded-full bg-amber-50 px-3 text-xs font-semibold text-amber-800 transition hover:bg-amber-100 disabled:opacity-30"
+        :disabled="!activeTab"
+        title="PDF-mentés: az oldal PDF-je a látott nézetből, egyedi rögzítési tokennel, hash-elve és naplózva, az aktív ügyhöz"
+        @click="emit('pdf', activeTab)"
+      >📄 PDF-mentés</button>
 
       <!-- Betöltési csík -->
       <div v-if="activeTab?.loading" class="absolute inset-x-0 bottom-0 h-0.5 overflow-hidden bg-sky-100">

@@ -308,6 +308,18 @@ pub fn verify(conn: &Connection, case_id: i64) -> Result<VerifyReport, String> {
                 }
             }
         }
+        // PDF-mentés: a PDF fájl hash-e egyezzen a naplózottal
+        if event_type == "pdf_captured" {
+            if let Ok(value) = serde_json::from_str::<Value>(payload) {
+                let path = value.get("pdf_file").and_then(|v| v.as_str()).unwrap_or("");
+                let logged = value.get("pdf_sha256").and_then(|v| v.as_str()).unwrap_or("");
+                match sha256_file(path) {
+                    Some(hash) if hash == logged && !logged.is_empty() => {}
+                    Some(_) => problems.push(format!("A(z) {seq}. bejegyzés PDF-je megváltozott.")),
+                    None => problems.push(format!("A(z) {seq}. bejegyzés PDF-je nem található.")),
+                }
+            }
+        }
         prev = entry_hash.clone();
         hashes.insert(*seq, entry_hash.clone());
     }

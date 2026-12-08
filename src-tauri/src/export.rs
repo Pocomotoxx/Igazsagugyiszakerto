@@ -135,6 +135,7 @@ fn capture_label(record: &ExportRecord) -> String {
     let kind = match record.capture_kind.as_str() {
         "kijelolt_szoveg" => "kijelölt szövegrészlet (nem a teljes oldal)",
         "kepkivagas" => "képkivágás (képernyőkép a látott nézetről)",
+        "pdf_mentes" => "PDF-mentés (az oldal PDF-je a látott nézetből)",
         "teljes_oldal" => "teljes oldal szövege",
         _ => "ismeretlen (régi rekord)",
     };
