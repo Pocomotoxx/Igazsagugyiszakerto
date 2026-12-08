@@ -109,13 +109,14 @@ export async function retryTab(tabId) {
   await activateTab(tabId);
 }
 
-export async function openTab({ caseId = null, runId = null, url, title, kind = "page", lazy = false, activate = true }) {
+export async function openTab({ caseId = null, runId = null, url, title, kind = "page", lazy = false, activate = true, group = "general" }) {
   await ensureListener();
   counter += 1;
   const tab = {
     // a fül az ügyéhez és a futamához kötött (a fül ügye és futama nem keveredhet)
     caseId,
     runId,
+    group,
     id: `t${Date.now().toString(36)}${counter}`,
     url,
     title: title || shortTitle(url),
@@ -152,8 +153,8 @@ export async function activateTab(tabId) {
 }
 
 /** Bezárja a korábbi keresés füleit (a kézzel nyitott oldalak megmaradnak). */
-export async function closeSearchTabs() {
-  const ids = browser.tabs.filter((tab) => tab.kind === "search").map((tab) => tab.id);
+export async function closeSearchTabs(group = "general") {
+  const ids = browser.tabs.filter((tab) => tab.kind === "search" && (tab.group || "general") === group).map((tab) => tab.id);
   // a bezárás közben nem aktiválunk másik fület (különben a lusta fülek sorra létrejönnének)
   for (const id of ids) await closeTab(id, { activateNext: false });
   if (!browser.tabs.some((tab) => tab.id === browser.activeId)) browser.activeId = null;
@@ -183,11 +184,16 @@ export function captureTab(tabId, selectionOnly = false) {
 export async function closeTab(tabId, { activateNext = true } = {}) {
   const index = browser.tabs.findIndex((tab) => tab.id === tabId);
   if (index === -1) return;
-  if (browser.tabs[index].created) await invoke("browser_close_tab", { tabId }).catch(() => {});
+  const removed = browser.tabs[index];
+  const group = removed.group || "general";
+  // a következő aktív fül ugyanabból a csoportból (Böngésző / Tudományos kutatás) való
+  const position = browser.tabs.slice(0, index).filter((tab) => (tab.group || "general") === group).length;
+  if (removed.created) await invoke("browser_close_tab", { tabId }).catch(() => {});
   browser.tabs.splice(index, 1);
   if (browser.activeId === tabId) {
     browser.activeId = null;
-    const next = browser.tabs[Math.min(index, browser.tabs.length - 1)];
+    const sameGroup = browser.tabs.filter((tab) => (tab.group || "general") === group);
+    const next = sameGroup[Math.min(position, sameGroup.length - 1)];
     if (next && activateNext) await activateTab(next.id);
   }
 }

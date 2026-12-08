@@ -16,6 +16,8 @@ import {
 const props = defineProps({
   caseId: { type: Number, default: null },
   platforms: { type: Array, default: () => [] },
+  // "general" = Böngésző, "science" = Tudományos kutatás
+  group: { type: String, default: "general" },
   enabledIds: { type: Array, default: () => [] },
   initialQuery: { type: String, default: "" },
 });
@@ -41,8 +43,11 @@ watch(selectionOnly, (value) => {
     // csak kényelmi beállítás
   }
 });
+const isScience = computed(() => props.group === "science");
+const groupPlatforms = computed(() => props.platforms.filter((p) => (p.group || "general") === props.group));
+const groupTabs = computed(() => browser.tabs.filter((tab) => (tab.group || "general") === props.group));
 const isEnabled = (id) => props.enabledIds.length === 0 || props.enabledIds.includes(id);
-const enabledCount = computed(() => props.platforms.filter((p) => isEnabled(p.id)).length);
+const enabledCount = computed(() => groupPlatforms.value.filter((p) => isEnabled(p.id)).length);
 function submitSearch() {
   const query = searchInput.value.trim();
   if (query) emit("search", query);
@@ -74,6 +79,8 @@ function measure() {
 let poll = null;
 
 onMounted(async () => {
+  // a másik csoport aktív füle nem látszhat ebben a nézetben
+  if (!groupTabs.value.some((tab) => tab.id === browser.activeId)) browser.activeId = groupTabs.value[0]?.id ?? null;
   await nextTick();
   measure();
   await showActive();
@@ -120,7 +127,7 @@ const displayAddress = computed(() => {
 });
 
 function newTab() {
-  emit("open-url", { url: "https://www.google.com/", title: "Új lap" });
+  emit("open-url", { url: isScience.value ? "https://scholar.google.com/" : "https://www.google.com/", title: "Új lap", group: props.group });
 }
 
 function onKey(event) {
@@ -157,7 +164,7 @@ async function submitAddress() {
     if (activeTab.value) {
       await navigate({ caseId: props.caseId, tabId: activeTab.value.id, url });
     } else {
-      emit("open-url", { url, title: "" });
+      emit("open-url", { url, title: "", group: props.group });
     }
   } catch (error) {
     emit("error", `Navigálás sikertelen: ${String(error)}`);
@@ -181,17 +188,17 @@ async function run(action) {
       <input
         v-model="searchInput"
         @keydown.enter="submitSearch"
-        placeholder="Keresés minden platformon (pl. takarítás eger órabér)"
+        :placeholder="isScience ? 'Keresés minden tudományos adatbázisban (pl. sleep apnea 2020..2023)' : 'Keresés minden platformon (pl. takarítás eger órabér)'"
         class="min-w-[240px] flex-1 rounded-full border border-slate-200 bg-white px-4 py-2 text-sm outline-none focus:border-slate-400"
       />
       <button @click="submitSearch" :disabled="!searchInput.trim()" class="rounded-full bg-sky-600 px-5 py-2 text-sm font-semibold text-white transition hover:bg-sky-500 disabled:opacity-50">
         Keresés
       </button>
       <button @click="platformsOpen = !platformsOpen" class="rounded-full border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:border-slate-300">
-        Platformok ({{ enabledCount }}/{{ platforms.length }}) ▾
+        Platformok ({{ enabledCount }}/{{ groupPlatforms.length }}) ▾
       </button>
       <div v-if="platformsOpen" class="absolute right-3 top-full z-20 mt-1 grid max-h-80 w-80 gap-1 overflow-auto rounded-2xl border border-slate-200 bg-white p-3 shadow-xl">
-        <label v-for="platform in platforms" :key="platform.id" class="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-xs hover:bg-slate-50">
+        <label v-for="platform in groupPlatforms" :key="platform.id" class="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-xs hover:bg-slate-50">
           <input type="checkbox" class="accent-slate-900" :checked="isEnabled(platform.id)" @change="emit('toggle-platform', platform.id)" />
           <span class="font-semibold text-slate-800">{{ platform.label }}</span>
           <span class="ml-auto text-[10px] uppercase tracking-wide text-slate-400">{{ platform.kind }}</span>
@@ -202,7 +209,7 @@ async function run(action) {
     <!-- Fülsáv -->
     <div class="flex items-end gap-1 overflow-x-auto bg-slate-200 px-2 pt-2">
       <div
-        v-for="tab in browser.tabs"
+        v-for="tab in groupTabs"
         :key="tab.id"
         @click="activateTab(tab.id)"
         @auxclick.middle.prevent="closeTab(tab.id)"
@@ -293,8 +300,8 @@ async function run(action) {
     <!-- Tartalom -->
     <div ref="viewport" class="relative h-[72vh] min-h-[440px] bg-white">
       <div v-if="!activeTab" class="flex h-full flex-col items-center justify-center gap-4 p-6 text-center">
-        <div class="text-lg font-semibold text-slate-700">IRBR böngésző</div>
-        <div class="max-w-md text-sm text-slate-500">Írj be egy keresést fent: minden platformhoz (Google, Facebook, Magyar Közlöny, Nemzeti Jogszabálytár, bíróságok stb.) külön fül nyílik a találataival.</div>
+        <div class="text-lg font-semibold text-slate-700">{{ isScience ? 'IRBR tudományos kutatás' : 'IRBR böngésző' }}</div>
+        <div class="max-w-md text-sm text-slate-500">{{ isScience ? 'Írj be egy keresést fent: minden tudományos adatbázishoz (Google Scholar, PubMed, Europe PMC, Semantic Scholar, BASE, CORE, arXiv, MTMT stb.) külön fül nyílik a találataival.' : 'Írj be egy keresést fent: minden platformhoz (Google, Facebook, Magyar Közlöny, Nemzeti Jogszabálytár, bíróságok stb.) külön fül nyílik a találataival.' }}</div>
       </div>
     </div>
   </div>

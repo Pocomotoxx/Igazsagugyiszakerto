@@ -67,12 +67,12 @@ A keresés a **Böngésző** fülön történik, úgy, mint egy böngészőben (
 | Platform | Lekérdezés |
 |---|---|
 | Google, Google Hírek, Bing, DuckDuckGo | a saját keresőoldal, a Google az operátorokkal és az évhatárral |
-| Google Scholar | évszűrő a `as_ylo`/`as_yhi` paraméterekkel |
 | YouTube, Reddit | operátormentes keresőszöveg a platform saját keresőjében |
-| Facebook, X | domainre szűkített Google-keresés (így bejelentkezés nélkül is látszik) |
+| Facebook | domainre szűkített Google-keresés (így bejelentkezés nélkül is látszik) |
 | Magyar Közlöny, Nemzeti Jogszabálytár, KSH, Bíróságok, Közbeszerzési Értesítő | domainre szűkített Google-keresés |
 | Anonimizált bírósági határozatok (e-akta), Kúria jogegységi határozatok | útvonalra szűkített Google-keresés (`site:domain/útvonal`) + a platform saját keresőoldala |
 
+- A **Tudományos kutatás** fül ugyanígy működik, külön fülsorral és külön keresővel: Google Scholar (évszűrő `as_ylo`/`as_yhi`), PubMed, Europe PMC, Semantic Scholar, BASE, CORE, arXiv (saját keresőoldalak, évszűrővel ahol van), valamint MTMT és REAL-J (domainre szűkített Google-keresés). A két fül találatai nem keverednek, és külön futamként rögzülnek.
 - A fülek **lustán töltődnek**: az első azonnal betölt, a többi akkor, amikor rákattintasz. A fül a platform nevét viseli.
 - A **Platformok** menüben kapcsolhatók ki a platformok; a választás megmarad.
 - Az **Archiválás** gomb az aktív fül *megjelenített* szövegét menti (azt, amit látsz, bejelentkezést kérő oldalon is) a hash-elt archívumba, az oldal által jelzett közzétételi és módosítási idővel. A mentés az aktuális keresési futamhoz kapcsolódik.

@@ -13,6 +13,7 @@ const allTabs = [
   { id: "demo", label: "Bemutató", advanced: true },
   { id: "cases", label: "Ügyek" },
   { id: "browser", label: "Böngésző" },
+  { id: "science", label: "Tudományos kutatás" },
   { id: "archive", label: "Archivum" },
   { id: "history", label: "Előzmények", advanced: true },
   { id: "audit", label: "Audit", advanced: true },
@@ -1024,15 +1025,15 @@ async function saveSourceReview(source) {
   }
 }
 
-async function openInBrowserPanel({ url, title }) {
+async function openInBrowserPanel({ url, title, group = "general" }) {
   if (!currentCase.value) {
     appError.value = "A böngésző használatához válassz aktív ügyet.";
     return;
   }
 
   try {
-    await openBrowserTab({ caseId: currentCase.value.id, url, title });
-    currentTab.value = "browser";
+    await openBrowserTab({ caseId: currentCase.value.id, url, title, group });
+    currentTab.value = group === "science" ? "science" : "browser";
   } catch (error) {
     appError.value = `A böngészőfül megnyitása sikertelen: ${String(error)}`;
   }
@@ -1040,7 +1041,7 @@ async function openInBrowserPanel({ url, title }) {
 
 const notice = ref("");
 
-async function runBrowserSearch(query) {
+async function runBrowserSearch(query, group = "general") {
   if (!currentCase.value) {
     appError.value = "A kereséshez válassz vagy hozz létre egy ügyet.";
     currentTab.value = "cases";
@@ -1052,19 +1053,19 @@ async function runBrowserSearch(query) {
   // az ügy az indításkor rögzül; minden várakozás után ellenőrizzük, hogy nem váltottak-e ügyet
   const op = beginOperation(() => currentCase.value?.id ?? null);
   try {
-    const links = await api("browser_tab_links", { query, enabledPlatforms: enabledPlatforms.value });
+    const links = await api("browser_tab_links", { query, enabledPlatforms: enabledPlatforms.value, group });
     op.assertSame();
     if (links.length === 0) {
       appError.value = "Nincs bekapcsolt platform. Kapcsolj be legalább egyet a Platformok menüben.";
       return;
     }
-    await closeSearchTabs();
+    await closeSearchTabs(group);
     op.assertSame();
     const runId = await api("record_search_run", {
       caseId: op.caseId,
-      summary: `Böngészős keresés: ${query}. Platformok: ${links.length}. Találatok: ${links.length}. Keresési terv-lépések: ${links.length}.`,
+      summary: `${group === "science" ? "Tudományos keresés" : "Böngészős keresés"}: ${query}. Platformok: ${links.length}. Találatok: ${links.length}. Keresési terv-lépések: ${links.length}.`,
       baseQuery: query,
-      engine: `böngésző | ${enabledPlatforms.value.length ? enabledPlatforms.value.join(", ") : "minden platform"}`,
+      engine: `${group === "science" ? "tudományos" : "böngésző"} | ${enabledPlatforms.value.length ? enabledPlatforms.value.join(", ") : "minden platform"}`,
       tierFilter: 0,
       planCount: links.length,
       resultCount: links.length,
@@ -1087,6 +1088,7 @@ async function runBrowserSearch(query) {
         url: links[index].url,
         title: links[index].label,
         kind: "search",
+        group,
         lazy: index > 0,
         activate: index === 0,
       });
@@ -1513,11 +1515,28 @@ function tierBadgeClass(tier) {
 
         <section v-else-if="currentTab === 'browser'">
           <BrowserPanel
+            key="browser-general"
             :case-id="currentCase?.id ?? null"
             :platforms="platformList"
             :enabled-ids="enabledPlatforms"
             :initial-query="rawQuery"
             @search="runBrowserSearch"
+            @toggle-platform="togglePlatform"
+            @open-url="openInBrowserPanel"
+            @archive="archiveBrowserTab"
+            @error="(message) => (appError = message)"
+          />
+        </section>
+
+        <section v-else-if="currentTab === 'science'">
+          <BrowserPanel
+            key="browser-science"
+            group="science"
+            :case-id="currentCase?.id ?? null"
+            :platforms="platformList"
+            :enabled-ids="enabledPlatforms"
+            :initial-query="rawQuery"
+            @search="(query) => runBrowserSearch(query, 'science')"
             @toggle-platform="togglePlatform"
             @open-url="openInBrowserPanel"
             @archive="archiveBrowserTab"
