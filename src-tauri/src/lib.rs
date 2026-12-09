@@ -955,8 +955,12 @@ struct CardSignResult {
     head_seq: i64,
 }
 
+type Signer = dyn Fn(&[u8]) -> Result<(Vec<u8>, cardsign::SignerInfo), String>;
+type SigVerifier = dyn Fn(&[u8], &[u8]) -> Result<cardsign::SignerInfo, String>;
+
 /// A bizonyíték-napló exportjának aláírása a szakértő kártyájával (CMS, különálló .p7s).
-fn sign_log_with_card(db_path: &str, case_id: i64) -> Result<CardSignResult, String> {
+/// Az aláíró és az ellenőrző cserélhető, hogy a tesztek ne nyissanak tanúsítvány-választó ablakot.
+fn sign_log_with_card(db_path: &str, case_id: i64, signer_fn: &Signer, verifier_fn: &SigVerifier) -> Result<CardSignResult, String> {
     let conn = get_connection(db_path)?;
     integrity::ensure_case_exists(&conn, case_id)?;
     let report = evidence::verify(&conn, case_id)?;
@@ -968,9 +972,9 @@ fn sign_log_with_card(db_path: &str, case_id: i64) -> Result<CardSignResult, Str
     }
     let json_path = evidence::export_package(&conn, case_id, &archive_dir_for(db_path))?;
     let data = fs::read(&json_path).map_err(|e| e.to_string())?;
-    let (signature, signer) = cardsign::sign_detached(&data)?;
+    let (signature, signer) = signer_fn(&data)?;
     // az elkészült aláírást azonnal ellenőrizzük is
-    cardsign::verify_detached(&data, &signature)?;
+    verifier_fn(&data, &signature)?;
     let signature_path = format!("{json_path}.p7s");
     shot::write_new(&signature_path, &signature)?;
     let head_seq = report.entries;
@@ -1007,7 +1011,7 @@ fn sign_log_with_card(db_path: &str, case_id: i64) -> Result<CardSignResult, Str
 #[tauri::command]
 async fn sign_evidence_with_card(state: tauri::State<'_, DbState>, case_id: i64) -> Result<CardSignResult, String> {
     let db_path = state.db_path.clone();
-    tauri::async_runtime::spawn_blocking(move || sign_log_with_card(&db_path, case_id))
+    tauri::async_runtime::spawn_blocking(move || sign_log_with_card(&db_path, case_id, &cardsign::sign_detached, &cardsign::verify_detached))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1023,7 +1027,7 @@ struct CardSignatureCheck {
 
 /// A naplóban rögzített kártyás aláírások újraellenőrzése (az aláírt fájl és az aláírás is megvan,
 /// a hash egyezik, és az aláírás érvényes). A tanúsítvány megbízhatóságát nem vizsgálja.
-fn check_card_signatures(conn: &Connection, case_id: i64) -> Result<Vec<CardSignatureCheck>, String> {
+fn check_card_signatures(conn: &Connection, case_id: i64, verifier_fn: &SigVerifier) -> Result<Vec<CardSignatureCheck>, String> {
     let mut stmt = conn
         .prepare("SELECT seq, payload FROM evidence_log WHERE case_id = ?1 AND event_type = 'card_signed' ORDER BY seq")
         .map_err(|e| e.to_string())?;
@@ -1047,7 +1051,7 @@ fn check_card_signatures(conn: &Connection, case_id: i64) -> Result<Vec<CardSign
             if shot::sha256_hex(&signature) != text("signature_sha256") {
                 return Err("Az aláírásfájl megváltozott.".into());
             }
-            let info = cardsign::verify_detached(&data, &signature)?;
+            let info = verifier_fn(&data, &signature)?;
             if info.cert_sha256 != text("signer_cert_sha256") {
                 return Err("Az aláíró tanúsítványa eltér a naplózottól.".into());
             }
@@ -1065,7 +1069,7 @@ fn check_card_signatures(conn: &Connection, case_id: i64) -> Result<Vec<CardSign
 fn verify_card_signatures(state: tauri::State<'_, DbState>, case_id: i64) -> Result<Vec<CardSignatureCheck>, String> {
     let conn = get_connection(&state.db_path)?;
     integrity::ensure_case_exists(&conn, case_id)?;
-    check_card_signatures(&conn, case_id)
+    check_card_signatures(&conn, case_id, &cardsign::verify_detached)
 }
 
 #[tauri::command]
@@ -2482,36 +2486,52 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn fake_signer(data: &[u8]) -> Result<(Vec<u8>, cardsign::SignerInfo), String> {
+        let mut sig = b"CMS:".to_vec();
+        sig.extend_from_slice(shot::sha256_hex(data).as_bytes());
+        Ok((sig, cardsign::SignerInfo { subject: "Dr. Teszt".into(), issuer: "Teszt CA".into(), cert_sha256: "aa".into() }))
+    }
+
+    fn fake_verifier(data: &[u8], signature: &[u8]) -> Result<cardsign::SignerInfo, String> {
+        let mut expected = b"CMS:".to_vec();
+        expected.extend_from_slice(shot::sha256_hex(data).as_bytes());
+        if signature == expected.as_slice() {
+            Ok(cardsign::SignerInfo { subject: "Dr. Teszt".into(), issuer: "Teszt CA".into(), cert_sha256: "aa".into() })
+        } else {
+            Err("Az aláírás érvénytelen.".into())
+        }
+    }
+
+    // FIGYELEM: a tesztek soha nem hívhatják a valódi cardsign függvényeket: Windows alatt azok
+    // tanúsítvány-választó ablakot nyitnak, és a CI-ban örökre várnának.
     #[test]
-    fn card_signing_requires_a_valid_chain_and_logged_signatures_are_checked_by_hash() {
+    fn card_signing_requires_a_valid_chain_and_the_signature_is_logged_and_checked() {
         let (dir, path) = temp_db("cardsign");
         let a = make_case(&path, "A");
         // üres naplóval nincs mit aláírni
-        assert!(sign_log_with_card(&path, a).unwrap_err().contains("nincs naplózott"));
+        assert!(sign_log_with_card(&path, a, &fake_signer, &fake_verifier).unwrap_err().contains("nincs naplózott"));
         store_source(&path, input(a, None, "tartalom")).unwrap();
-        // Linuxon a kártyás aláírás nem érhető el: a hiba érthető, és semmi nem marad félig
-        let error = sign_log_with_card(&path, a).unwrap_err();
-        assert!(error.contains("Windows"), "{error}");
-        // a naplóban rögzített aláírás ellenőrzése: hiányzó fájl és megváltozott fájl is hiba
+        // ha az aláíró hibát ad (pl. nincs kiválasztott tanúsítvány), semmi nem marad félig
+        let refused = sign_log_with_card(&path, a, &|_: &[u8]| Err("Nem választottál tanúsítványt.".to_string()), &fake_verifier).unwrap_err();
+        assert!(refused.contains("tanúsítványt"));
         let conn = get_connection(&path).unwrap();
-        let json = dir.join("export.json");
-        let sig = dir.join("export.json.p7s");
-        fs::write(&json, "{}").unwrap();
-        fs::write(&sig, "szig").unwrap();
-        let key = evidence::load_or_create_key(&path).unwrap();
-        evidence::append(&conn, &key, a, "card_signed", None, serde_json::json!({
-            "json_file": json.to_string_lossy(), "json_sha256": shot::sha256_hex(b"{}"),
-            "signature_file": sig.to_string_lossy(), "signature_sha256": shot::sha256_hex(b"szig"),
-            "signer_subject": "Dr. Teszt", "signer_cert_sha256": "aa", "signed_at_utc": "2026-12-08T22:00:00Z"
-        })).unwrap();
-        assert!(evidence::verify(&conn, a).unwrap().ok);
-        let checks = check_card_signatures(&conn, a).unwrap();
-        assert_eq!(checks.len(), 1);
-        assert!(!checks[0].ok, "Linuxon az aláírás-ellenőrzés nem érhető el");
-        fs::write(&sig, "hamis").unwrap();
-        let tampered = check_card_signatures(&conn, a).unwrap();
-        assert!(tampered[0].message.contains("aláírásfájl megváltozott"), "{}", tampered[0].message);
+        assert_eq!(check_card_signatures(&conn, a, &fake_verifier).unwrap().len(), 0);
+        // sikeres aláírás
+        let result = sign_log_with_card(&path, a, &fake_signer, &fake_verifier).unwrap();
+        assert_eq!(result.signer.subject, "Dr. Teszt");
+        assert!(Path::new(&result.signature_path).exists());
+        let report = evidence::verify(&conn, a).unwrap();
+        assert!(report.ok && report.entries == 2, "{:?}", report.problems);
+        let checks = check_card_signatures(&conn, a, &fake_verifier).unwrap();
+        assert!(checks.len() == 1 && checks[0].ok, "{:?}", checks.iter().map(|c| c.message.clone()).collect::<Vec<_>>());
+        // az aláírt export vagy az aláírás átírása kiderül
+        fs::write(&result.signature_path, "hamis").unwrap();
+        let tampered = check_card_signatures(&conn, a, &fake_verifier).unwrap();
+        assert!(!tampered[0].ok && tampered[0].message.contains("aláírásfájl megváltozott"), "{}", tampered[0].message);
         assert!(evidence::verify(&conn, a).unwrap().problems.iter().any(|p| p.contains("aláírásfájlja megváltozott")));
+        // sérült lánccal nem ír alá
+        conn.execute_batch("DROP TRIGGER trg_evidence_log_no_update; UPDATE evidence_log SET payload = '{}' WHERE seq = 1;").unwrap();
+        assert!(sign_log_with_card(&path, a, &fake_signer, &fake_verifier).unwrap_err().contains("eltérést"));
         let _ = fs::remove_dir_all(&dir);
     }
 
