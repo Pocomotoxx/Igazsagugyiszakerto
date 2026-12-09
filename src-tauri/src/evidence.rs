@@ -320,6 +320,20 @@ pub fn verify(conn: &Connection, case_id: i64) -> Result<VerifyReport, String> {
                 }
             }
         }
+        // kártyás aláírás: az aláírt export és az aláírásfájl hash-e egyezzen a naplózottal
+        if event_type == "card_signed" {
+            if let Ok(value) = serde_json::from_str::<Value>(payload) {
+                for (file_key, hash_key, name) in [("json_file", "json_sha256", "aláírt exportfájlja"), ("signature_file", "signature_sha256", "aláírásfájlja")] {
+                    let path = value.get(file_key).and_then(|v| v.as_str()).unwrap_or("");
+                    let logged = value.get(hash_key).and_then(|v| v.as_str()).unwrap_or("");
+                    match sha256_file(path) {
+                        Some(hash) if hash == logged && !logged.is_empty() => {}
+                        Some(_) => problems.push(format!("A(z) {seq}. bejegyzés {name} megváltozott.")),
+                        None => problems.push(format!("A(z) {seq}. bejegyzés {name} nem található.")),
+                    }
+                }
+            }
+        }
         prev = entry_hash.clone();
         hashes.insert(*seq, entry_hash.clone());
     }
