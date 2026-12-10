@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import HelpTooltip from "./components/HelpTooltip.vue";
 import SourceReviewPanel from "./components/SourceReviewPanel.vue";
 import BrowserPanel from "./components/BrowserPanel.vue";
@@ -1041,6 +1042,38 @@ async function openInBrowserPanel({ url, title, group = "general" }) {
 }
 
 const notice = ref("");
+const savedFiles = ref({ sourceId: null, files: [] });
+
+watch(notice, (value) => {
+  if (!value) savedFiles.value = { sourceId: null, files: [] };
+});
+
+async function showSavedFiles(source) {
+  try {
+    savedFiles.value = { sourceId: source.id, files: await api("list_source_files", { sourceId: source.id }) };
+  } catch {
+    savedFiles.value = { sourceId: null, files: [] };
+  }
+}
+
+async function revealSavedFile(file) {
+  try {
+    await revealItemInDir(file.path);
+  } catch (error) {
+    appError.value = `A mappa nem nyitható meg: ${error}`;
+  }
+}
+
+async function saveSavedFileAs(file) {
+  try {
+    const dest = await saveDialog({ defaultPath: file.name, title: `${file.label} mentése másként` });
+    if (!dest) return;
+    await api("export_source_file", { sourceId: savedFiles.value.sourceId, kind: file.kind, dest });
+    notice.value = `Elmentve: ${dest}`;
+  } catch (error) {
+    appError.value = String(error);
+  }
+}
 
 async function runBrowserSearch(query, group = "general") {
   if (!currentCase.value) {
@@ -1189,6 +1222,7 @@ async function archiveBrowserCrop(tab) {
     if (op.same()) {
       await Promise.all([loadSources(), loadAuditLogs()]);
       notice.value = `Képkivágás archiválva: ${source.title || source.url}`;
+      await showSavedFiles(source);
     }
   } catch (error) {
     notice.value = "";
@@ -1225,6 +1259,7 @@ async function archiveBrowserPdf(tab) {
     op.assertSame();
     await Promise.all([loadSources(), loadAuditLogs()]);
     notice.value = `PDF archiválva: ${source.title || source.url}`;
+    await showSavedFiles(source);
   } catch (error) {
     notice.value = "";
     if (error instanceof CaseChangedError) {
@@ -1395,6 +1430,14 @@ function tierBadgeClass(tier) {
 
       <div v-if="notice" class="mb-4 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
         {{ notice }}
+        <ul v-if="savedFiles.files.length" class="mt-2 space-y-1">
+          <li v-for="file in savedFiles.files" :key="file.kind" class="flex flex-wrap items-center gap-2">
+            <span class="font-semibold">{{ file.label }}:</span>
+            <span class="break-all text-xs">{{ file.path }}</span>
+            <button class="rounded-lg border border-emerald-300 bg-white px-2 py-0.5 text-xs" @click="revealSavedFile(file)">Mappa megnyitása</button>
+            <button class="rounded-lg border border-emerald-300 bg-white px-2 py-0.5 text-xs" @click="saveSavedFileAs(file)">Mentés másként…</button>
+          </li>
+        </ul>
       </div>
 
       <div v-if="searchWarning" class="mb-4 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">

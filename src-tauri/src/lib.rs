@@ -740,6 +740,73 @@ fn delete_case(state: tauri::State<'_, DbState>, id: i64) -> Result<String, Stri
     remove_case(&state.db_path, id)
 }
 
+#[derive(Serialize, Debug, PartialEq)]
+pub struct SourceFile {
+    pub kind: String,
+    pub label: String,
+    pub path: String,
+    pub name: String,
+}
+
+/// A forráshoz tartozó, ténylegesen létező archív fájlok (szöveg, nézet-kép, kivágás, PDF).
+fn source_files_for(db_path: &str, file_path: &str) -> Vec<SourceFile> {
+    if file_path.is_empty() || !is_within_archive(db_path, file_path) {
+        return Vec::new();
+    }
+    let (view, crop) = shot::sibling_paths(file_path);
+    let candidates = [
+        ("pdf", "PDF", pdfcap::pdf_path(file_path)),
+        ("kivagas", "Kivágott kép", crop),
+        ("nezet", "Teljes nézet (kép)", view),
+        ("szoveg", "Szöveges mentés", file_path.to_string()),
+    ];
+    candidates
+        .into_iter()
+        .filter(|(_, _, p)| Path::new(p).is_file() && is_within_archive(db_path, p))
+        .map(|(kind, label, p)| SourceFile {
+            kind: kind.to_string(),
+            label: label.to_string(),
+            name: Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            path: p,
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn list_source_files(state: tauri::State<'_, DbState>, source_id: i64) -> Result<Vec<SourceFile>, String> {
+    let conn = get_connection(&state.db_path)?;
+    let file_path: String = conn
+        .query_row("SELECT file_path FROM sources WHERE id = ?1", params![source_id], |r| r.get(0))
+        .map_err(|e| format!("A forrás nem található: {e}"))?;
+    Ok(source_files_for(&state.db_path, &file_path))
+}
+
+/// Egy archív fájl másolása a felhasználó által választott helyre (az eredeti érintetlen marad).
+#[tauri::command]
+fn export_source_file(state: tauri::State<'_, DbState>, source_id: i64, kind: String, dest: String) -> Result<String, String> {
+    let conn = get_connection(&state.db_path)?;
+    let file_path: String = conn
+        .query_row("SELECT file_path FROM sources WHERE id = ?1", params![source_id], |r| r.get(0))
+        .map_err(|e| format!("A forrás nem található: {e}"))?;
+    copy_source_file(&state.db_path, &file_path, &kind, &dest)
+}
+
+fn copy_source_file(db_path: &str, file_path: &str, kind: &str, dest: &str) -> Result<String, String> {
+    let file = source_files_for(db_path, file_path)
+        .into_iter()
+        .find(|f| f.kind == kind)
+        .ok_or_else(|| "Ez a fájl nem található az archívumban.".to_string())?;
+    if dest.trim().is_empty() {
+        return Err("Nincs megadva célhely.".to_string());
+    }
+    let dest_dir = Path::new(dest).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+    if is_within_archive(db_path, dest) || is_within_archive(db_path, &dest_dir) {
+        return Err("A célhely nem lehet az archív mappa.".to_string());
+    }
+    fs::copy(&file.path, dest).map_err(|e| format!("A másolás nem sikerült: {e}"))?;
+    Ok(dest.to_string())
+}
+
 #[tauri::command]
 fn get_sources(state: tauri::State<'_, DbState>, case_id: i64) -> Result<Vec<Source>, String> {
     let conn = get_connection(&state.db_path)?;
@@ -2203,6 +2270,7 @@ fn get_report_versions(
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let app_data_dir = app
                 .path()
@@ -2251,6 +2319,8 @@ pub fn run() {
             browser_crop_start,
             archive_screenshot,
             archive_pdf,
+            list_source_files,
+            export_source_file,
             verify_evidence,
             timestamp_evidence,
             export_evidence,
@@ -2264,6 +2334,27 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_files_listed_and_copied_safely() {
+        let dir = std::env::temp_dir().join(format!("irbr_sf_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let archive = dir.join("archive");
+        fs::create_dir_all(&archive).unwrap();
+        let db = dir.join("x.db").to_string_lossy().to_string();
+        let txt = archive.join("src_1_1.txt");
+        fs::write(&txt, "a").unwrap();
+        fs::write(archive.join("src_1_1.pdf"), "pdf").unwrap();
+        let txt_s = txt.to_string_lossy().to_string();
+        let files = source_files_for(&db, &txt_s);
+        assert_eq!(files.iter().map(|f| f.kind.as_str()).collect::<Vec<_>>(), vec!["pdf", "szoveg"]);
+        let out = dir.join("masolat.pdf");
+        copy_source_file(&db, &txt_s, "pdf", &out.to_string_lossy()).unwrap();
+        assert_eq!(fs::read_to_string(&out).unwrap(), "pdf");
+        assert!(copy_source_file(&db, &txt_s, "kivagas", &out.to_string_lossy()).is_err());
+        assert!(copy_source_file(&db, &txt_s, "pdf", &archive.join("y.pdf").to_string_lossy()).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn is_within_archive_allows_only_archive_files() {
