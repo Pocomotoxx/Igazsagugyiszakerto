@@ -403,6 +403,48 @@ fn archive_dir_for(db_path: &str) -> PathBuf {
         .join("archive")
 }
 
+/// Az ügy saját almappája az archívumban: `ugy_<id>_<ekezet-nelkuli-cim>`; ha már van `ugy_<id>_*`, azt használja.
+fn case_dir_for(db_path: &str, case_id: i64) -> Result<PathBuf, String> {
+    let base = archive_dir_for(db_path);
+    let prefix = format!("ugy_{case_id}_");
+    if let Ok(entries) = fs::read_dir(&base) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) && entry.path().is_dir() {
+                return Ok(entry.path());
+            }
+        }
+    }
+    let title: String = get_connection(db_path)
+        .ok()
+        .and_then(|c| c.query_row("SELECT title FROM cases WHERE id = ?1", params![case_id], |r| r.get(0)).ok())
+        .unwrap_or_default();
+    let dir = base.join(format!("{prefix}{}", slugify(&title)));
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn slugify(title: &str) -> String {
+    let mut out = String::new();
+    for ch in title.chars() {
+        let mapped = match ch {
+            'á' | 'Á' => 'a', 'é' | 'É' => 'e', 'í' | 'Í' => 'i',
+            'ó' | 'Ó' | 'ö' | 'Ö' | 'ő' | 'Ő' => 'o',
+            'ú' | 'Ú' | 'ü' | 'Ü' | 'ű' | 'Ű' => 'u',
+            c if c.is_ascii_alphanumeric() => c.to_ascii_lowercase(),
+            _ => '-',
+        };
+        if mapped == '-' && (out.is_empty() || out.ends_with('-')) {
+            continue;
+        }
+        out.push(mapped);
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    let out = out.trim_end_matches('-').to_string();
+    if out.is_empty() { "nevtelen".to_string() } else { out }
+}
+
 /// true, ha a `candidate` az archive mappán belül van (kanonizált út-összevetés, SEC-3).
 fn is_within_archive(db_path: &str, candidate: &str) -> bool {
     let base = match archive_dir_for(db_path).canonicalize() {
@@ -723,6 +765,15 @@ fn remove_case(db_path: &str, id: i64) -> Result<String, String> {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => failed_files += 1,
+        }
+    }
+
+    // az ügy üres almappája is megszűnik (remove_dir csak üreset töröl)
+    for path in &file_paths {
+        if let Some(parent) = Path::new(path).parent() {
+            if parent != archive_dir_for(db_path) && parent.starts_with(archive_dir_for(db_path)) {
+                let _ = fs::remove_dir(parent);
+            }
         }
     }
 
@@ -1371,8 +1422,7 @@ pub fn store_source(db_path: &str, input: ArchiveInput) -> Result<Source, String
     hasher.update(content.as_bytes());
     let hash_hex = hex::encode(hasher.finalize());
 
-    let archive_dir = archive_dir_for(db_path);
-    fs::create_dir_all(&archive_dir).map_err(|e| e.to_string())?;
+    let archive_dir = case_dir_for(db_path, case_id)?;
 
     // kizárólagos fájllétrehozás: azonos ezredmásodpercnél sem írható felül másik forrás fájlja
     let mut file_path = archive_dir.join(format!("src_{case_id}_{}.txt", Local::now().timestamp_millis()));
@@ -2334,6 +2384,12 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slugify_folds_hungarian_accents() {
+        assert_eq!(slugify("Árvíztűrő tükörfúrógép ügy!"), "arvizturo-tukorfurogep-ugy");
+        assert_eq!(slugify("???"), "nevtelen");
+    }
 
     #[test]
     fn source_files_listed_and_copied_safely() {
